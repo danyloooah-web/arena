@@ -1,0 +1,593 @@
+# ORIGIN. The base of this bundle is the public bundle of UID 46 of this arena, content hash fd936511b61e1d5f35cbdbc30f296c609376bb8e213d45b978cc4221ccdc0ff9. Its Python frame and most of its kernels
+# are used here: packed expert weights and their kernel, hyper-connection and projection kernels, the choice of the blocks in the decode attention (its core only in the draft layer while all contexts
+# have at most 1,024 tokens), output head, compact recurrent states, host cache tier, scheduling and batch rules. They are not our work. Of the 179 functions and classes at the top level of the file
+# (methods and inner functions not counted), 64 are the base's unchanged, 36 are changed and 79 are new.
+#
+# READING. kernels/layers.py has 24,192 lines (2.9 MB). Lines 8,988 to 18,222 are one data table (PICTURE, base85, 67 % of the file, described below); the other 14,957 lines are the code and a second,
+# small table (DRAFT_PICTURE, lines 145 to 377, 48 KB, described below). The file reads no environment variables and no files, starts no threads or processes, opens no connections and never asks
+# whether it is timed or audited. It uses eight CUDA streams of its own (base: six): three for launches side by side, one of higher priority for the recording of its graphs and for the first layer in
+# graphs with several streams, one of higher priority for the look at the recurrent states in the first layer, one for the kernels of class Hall and two for the copies of the host cache tier; waits
+# and events join them with the engine's stream. Some launches depend on whether a CUDA graph is being captured (number of streams, launch-order edges between kernels, class Merge, class Small, the
+# join of the residuals, the stream of gdn_plan): that changes the order of the launches and the last bits of sums, not the formulas (three cases in which more changes stand at the end of this
+# paragraph). In layers 0 to 39 the mixing blocks, the projections (in the layers of class Crowd, below, in graphs of 1,024 rows and more, only the output projection) and the experts run from CUDA
+# graphs that the file records itself at the first forward pass outside a capture that finds all 40 layers prepared (base's class LayerReplay, padded to fixed sizes): in every step of more than 512
+# rows, also when the engine runs without graphs, and, when the engine uses its breakable graphs, in the steps of up to 512 rows that have no whole decode graph (mainly steps with prompt rows). The
+# attention and recurrence cores, those input projections, the launches in front of layer 1 (the join of the residual and the n-gram layer) and, in front of class Crowd, the first mixing block are
+# launched directly between them. The draft layer does not use these graphs. In steps of up to 512 rows with prompt rows the graphs also pad the number of rows, and some mixing blocks, the shared
+# expert and the n-gram layer then run other kernels than without graphs (see _hcd_combine, class Small and class Enrich below): the same formulas with other intermediate roundings. Three things
+# differ by more than such roundings between a run with the engine's graphs and one without. In steps of up to 512 rows that hold rows of decoding requests and rows of prompts, the recurrent layers
+# keep the decode rows in the compact form and give the prompt rows to class Reel where it fits (both below) only with the engine's breakable graphs; without them vLLM's and FlashInfer's kernels run
+# all rows and write whole matrices. In the steps of up to 512 rows that run from this file's graphs, the rows that only fill a graph up to its size can raise a common scale of the experts (see decide
+# below); without the engine's graphs these steps have no such rows. And while no context of a step is longer than 1,024 tokens, the draft layer's attention reads its 8-bit copies only in the engine's
+# whole decode graphs.
+#
+# OURS, in kernels/layers.py:
+#  - gdn_brief: recurrent decode kernel for requests in the compact form (replaces the base's gdn_lazy; same formulas, the form of the states is described below). Every head of a request is an item.
+#    Four blocks of 128 threads share an SM, and each does everything for an item itself: it loads the base matrix and the log, multiplies both with the new keys and queries on the matrix unit, runs
+#    the recurrence on scalars per row, writes the outputs and the new rows of the log and, for a request that folds, the new base. The first rounds of items go by the number of the block, the later
+#    ones by ticket; requests that need whole matrices stand first in the work list, those that fold last.
+#  - gdn_brief does not read the base matrix of a head whose base has faded (described below under Recurrent states). In a decode step of 112 requests or fewer that is about one head in six in our
+#    recordings of chats.
+#  - gdn_plan (base's) looks up, once a step in the first recurrent layer, in which form and in which pages the recurrent states of the step's requests lie. In the engine's whole decode graphs of 196
+#    to 384 rows it now runs beside that layer's input projection, on the stream of higher priority, and reads one number of each of its tables at its start, so that their pages are fetched at the
+#    same time (these numbers are not used); the recurrence waits for both.
+#  - _hcd_combine, _hcd_sum, _hcd_mix: residual join and hyper-connection mixing in three launches, in steps of 68 to 384 rows after padding to the captured size. That holds for the draft layer too:
+#    this file records no graphs for it, but the engine's own graphs (up to 512 rows) pad its passes; outside of graphs its real number of rows counts. The first mixing block of layer 1, where nothing
+#    is added, takes them with a block output of zeros and injection logits of zero. In the first mixing block of the draft layer stock adds the block output without injection logits, that is with a
+#    weight of 1; there the three launches get injection logits of zero, which stand for the same weight of 1. The first mixing block of layer 0 keeps the base's kernel, and so does that of layer 1 in
+#    the graph of 256 rows that this file records itself (it serves mainly steps of up to 256 rows with prompt rows, while the engine uses its breakable graphs). Everywhere else all rows of a step of
+#    this size take these launches, the prompt rows of a mixed step too.
+#  - class Tall and class Tall2 (kernels hm, hs, hb): the same block in three launches in steps of 639 to 4,032 rows after padding to the captured size (513 to 4,032 real rows), that is in steps with
+#    prompt rows, and in full steps (padded to 4,096 rows) that hold decode rows, which have captured graphs of their own. The kernels that run are those of class Tall2 (hm and hb ask for their small
+#    operands first; that changes no number); class Tall gives them their frame, its own kernel texts are the first form and are built only if the constant TALL2 is switched off. Full steps of prompt
+#    rows only keep the base's kernel, which rounds as stock does: the engine's warm-up step is 4,096 rows of one filler token, all alike, and there one tie in the router would count for a third of
+#    the rows. The number of rows, and in full steps whether decode rows are among them, decides which kernel runs; the choice is the same in the timed run and in the audit. The first mixing block of
+#    layer 0 and of layer 1 keeps the base's kernels; in the draft layer only the second block takes these launches, by its real number of rows (639 to 4,032).
+#  - class Merge (kernel add_parts): decode attention (target layers: in steps of more than 64 rows, smaller ones keep vLLM's own, as in the base), adds the four parts of the core with the base's
+#    operations. In steps without prompt rows a block starts when the parts of its rows are done, not behind the whole core. This holds in captured graphs; in eager mode the same kernel is launched
+#    behind the core, with the same values.
+#  - order of the decode attention: the core, and in steps without prompt rows also the merge, take the first 33 requests as they are numbered, the others longest block list first (an entry without an
+#    8-bit copy counts twice); passes of the draft layer with one row a request take all requests as they are numbered. The base's kernel that chooses the blocks writes this order at its end.
+#  - L2 discards: the base's kernel that chooses the blocks drops the block scores after it has copied them to shared memory; add_parts drops the four parts, the queries and the gates, in steps
+#    without prompt rows also the projection's output. They leave the L2 cache after their last read instead of being written back to memory. Nothing reads these buffers later.
+#  - block scores of the decode rows: two tiles a program in steps without prompt rows; the choice of the blocks is launched while the score programs still run, in captured graphs and outside of them
+#    where vLLM starts the score kernel early (up to 8,192 score programs), else behind them (it waits for them before it reads a score). With two tiles a program vLLM's early start of the score
+#    kernel applies to more steps than in the base.
+#  - more L2 discards in decode steps: gdn_brief drops the values and gates of an item once they are in shared memory, _hcd_sum drops the partial sums it has added, and so does hs of class Tall2 in
+#    its steps. Each of these lines has one reader and holds nothing else. _hcd_mix does not read the coming projection's weight ahead.
+#  - PICK / Pick: exact selection of the 512 largest block scores of a prompt row (replaces vLLM's top-k call there; checked against it at start-up; other shapes still use vLLM's). Two forms: from
+#    50,000,000 bytes of scores in a launch on, a row's scores are read once into shared memory.
+#  - score_prompts: vLLM's own block-score kernel for prompt rows, launched with tiles of 32 rows x 8 x 64 blocks.
+#  - steps with prompt rows: in steps that class Reel serves (below) the recurrence of the prompt rows gets its place on the GPU first; in the others a rule from the number and length of the prompts
+#    and the number of decoding requests (base: without the last) says which of the two recurrences, prompt or decode rows, does.
+#  - the zero bias of the padded prompt products is made with the module and shared.
+#  - expert kernel up to 512 rows: shorter loader of the token rows, empty rows are filled with zeros instead of keeping old data, and the second products of up to 64 of the shortest work lists (up to
+#    16 rows, 8 with the second FP8 value) are handed out last. In steps of fewer than 121 rows on several streams all blocks of the kernel start at once.
+#  - tables FORMS, FORMS_DOWN, LIGHT, LIGHT_DOWN and PICTURE. The first four say in how many bits the weights of an expert of layers 0 to 39 are stored, for its first product (gate and up matrix) and
+#    its second one (down matrix); they replace the base's table RARE. Which expert takes the lighter form was chosen on such chats (see PICTURE), on a few fixed texts and on the engine's own warm-up
+#    step (4,096 rows of one filler token), with nine experts of layers 21 to 31 put back to the heavier form of the first product after a test on 117 harder prompt texts (among them strings of hex
+#    digits, DNA, protein and numbers), so that the error of the experts' sum stays small in single rows, too. PICTURE (base85, 1.48 MB of data): statistics of the inputs of the expert layers 0 to 39:
+#    for every layer the mean, 16 directions and the remaining spread of the 2,048 channels. We measured them on 36 chats (54,000 tokens with their prompts) that the unmodified model wrote itself in
+#    answer to prompts of the arena's public file examples/arena_inputs/qwen435b/development-requests.json. PICTURE holds no weights, prompts or tokens. It is read once, when the weights are packed at
+#    start-up: 24,576 random inputs a layer are drawn from it with a fixed seed, and the rounding error of a weight is carried on to the later inputs of its row by these statistics (error feedback),
+#    in every form. No kernel reads it while serving. The six-bit format is the base's. The five-bit format has the base's layout, but the kernel keeps one more mantissa bit when it opens a word (mask
+#    0x9F9F9F9F): that bit is a sum of bits that are stored for other codes, and the program that packs the weights looks for the codes that fit best. The kernel is the base's, compiled for every pair
+#    of forms in use once for steps of more than 512 rows and once or twice for smaller ones (without and with the second FP8 value), with a four-bit form of ours: eight codes of four bits in a 32-bit
+#    word w; the kernel opens them as w & 0x9F9F9F9F and (w << 2 ^ w >> 2) & 0x9F9F9F9F, so that sign, two exponent bits and three mantissa bits of a code are stored bits or sums of two stored bits,
+#    and the program that packs the weights looks for the best words (trellis coded quantization, with the error feedback described above).
+#  - class Small (kernel shared_small): up product, SiLU and product, and down product of the shared expert in one launch beside the routed experts. It replaces two cuBLAS launches and vLLM's
+#    activation kernel in the engine's own captured graphs of 185 to 384 rows and in steps of 121 to 512 rows that run outside any graph (the engine's captured graphs of other sizes, and steps and
+#    draft passes of up to 120 rows, keep those launches), as when the engine runs without graphs. Steps of more than 512 rows run it as well, in front of the routed experts, which take its cores when
+#    it ends; there the gate that this kernel makes from the same rows (sums in FP32, rounded once) is the one that counts. Full steps (more than 4,032 rows) of prompt rows only, and steps of up to
+#    512 rows that run from the graphs this file records itself, keep vLLM's launches. In steps of up to 512 rows the gate comes from vLLM's own launch. It runs on four SMs for every 192 rows, which
+#    the expert kernel leaves free until this launch ends (base: 8 throughout, from 1,600 rows on none). In steps of up to 512 rows it is launched behind the choice of the experts (decide) in layer 0
+#    and in the draft layer and in front of it in the other layers; in larger steps it stands in front of the router product in every layer. The blocks of a cluster load rows and weights for each
+#    other. Sums in FP32, every product rounded to BF16 once, as in the launches it replaces; the results differ from theirs at rounding level.
+#  - decode steps of 196 to 384 rows go to class Whole (below), so the base's kernel pour_fold (input projection and short convolution of the recurrent layers) is still built but no longer used. The
+#    base's kernel pour (the projection alone) serves the other steps of 196 to 384 rows (base: from 320).
+#  - decide: router product, choice of the eight experts of every row and the work lists of the expert kernel in one launch, in steps of up to 512 rows (instead of cuBLAS and the base's kernel
+#    choose_routes). In larger steps the router product stays vLLM's, and one launch behind it (choose_many) makes the softmax, the choice of the eight experts and the work lists, instead of vLLM's
+#    launches and the base's kernel gather_routes; rows that only fill a graph up to its size get no expert there, nobody reads their results. In the graphs of up to 512 rows that this file records,
+#    and in full steps of prompt rows only, such rows hold old data, get experts and can raise the common scale of a work chunk (base: in all of these graphs). Full steps (more than 4,032 rows) of
+#    prompt rows only (in the draft layer, whose passes of more than 512 rows are not padded, every step of exactly 4,096 rows and no other, for class Small as well) keep vLLM's own router and
+#    gather_routes. In steps of up to 512 rows the router product is summed in two halves in FP32 and rounded to BF16 once, and where the experts run on several streams 12 instead of 8 cores read the
+#    first expert weights ahead.
+#  - expert kernel in steps of more than 512 rows: behind the chunks of the first 33 experts, which keep their own order, work chunks of one class of length (up to 16, 32, 64 or 96 rows) follow each
+#    other (in full steps of prompt rows only: the order of the experts), the eight pieces of a chunk's second product are handed out together (those of the last chunks in halves, quarters and one by
+#    one), places of a chunk without a row hold zeros instead of copies of its first row (products with zeros need less power), and the scales of the next chunk are read ahead. Same products and same
+#    rounding; what changes is the order in which the outputs of a row's eight experts are added.
+#  - class Enrich (kernels ple_read, ple_step, ple_run): the layer in front of layer 1 that adds rows of the n-gram table to the hidden states. Scaling of the looked-up rows, gate, norms, convolution
+#    and its state run in two or three launches (and one more of vLLM's where a prompt crosses a page border) beside the projection (vLLM: eight to 13 launches in all). Same formulas; sums in FP32,
+#    the values that go into the state and the result are rounded to BF16 once each. ple_step reads the convolution states of its requests and moves the rows that stay in them before it waits for the
+#    projection and the hidden states; it needs nothing of this step for that. In steps of 196 to 384 rows the projection goes through the base's kernel for input projections (class Early). In steps
+#    of this size that run in the engine's whole decode graphs (decode-only steps) or outside of any graph, the first layer launches what the lookup alone decides, on the stream of class Hall:
+#    ple_read behind vLLM's lookup, and the product of its rows with the key and value weights behind the work lists of the first layer's experts; layer 1 takes that product only if step, number of
+#    rows, ids and capture state are those of the first layer's launch, otherwise it makes everything itself (same kernels, same values). In full steps (more than 4,032 rows) of prompt rows only,
+#    vLLM's launches do everything but the scaling of the rows. In steps of up to 512 rows with prompt rows that the engine pads up to one of its graph sizes, and in steps with a prompt piece of one
+#    token, they do the gate, the norms, the convolution and its state. A number that is not finite in a row's hidden state makes all 2,048 features of that stream NaN in this row and in the
+#    convolution state.
+#  - class Reel (kernels conv and rule): the prompt rows of the recurrent layers in steps that also hold decode rows. conv does the causal convolution over four tokens with SiLU, the queries and keys
+#    of length 1, the values, and the windows behind the last token and at a page border, for the decode rows of such a step only the convolution and their windows (instead of vLLM's gdn_prefill_conv
+#    and the launch for the decode rows). rule makes the decays and does the recurrence of these prompts in chunks of 64 tokens with the row norm and the gate; it reads the first state from its page
+#    and writes the last state and the state at a page border into their pages (instead of FlashInfer's gated delta rule kernel and vLLM's launches around it). Same formulas in the same order of
+#    tokens. A state is FP32 while the rows of its prompt run, and the products read a copy of it that is rounded to BF16 every 64 tokens. The other operands of these products are BF16 numbers as
+#    well: the differences between the values and what the state predicts, the corrections, and, inside a chunk, the products of queries with keys and of keys with keys, each with its decays. The
+#    errors given below include this; rows and states are rounded to BF16 once when they are written. Error of a row against FP64: 2.4 to 4.4e-3 on average in seven cases (vLLM's and FlashInfer's
+#    kernels on the same cases: 2.9 to 4.9e-3); over 205 random cases at most 5.0e-3 on average and 6.5e-3 in a single row. These kernels serve a step of at most 31 prompts whose longest one has at
+#    most 832 new tokens plus .8 times the new tokens of its other prompts; the lengths decide, and in steps of up to 512 rows also whether the engine runs with its breakable graphs: without them (as
+#    in an eager audit) such steps keep vLLM's and FlashInfer's kernels. Longer prompts and steps of prompt rows only, among them the engine's warm-up step, keep vLLM's and FlashInfer's kernels.
+#  - class Windowed (kernels plan, unite and attend_windows): attention of the prompt rows in windows of 16 neighbouring rows of a request, instead of the base's kernels for the same windows and in
+#    the same steps (64 prompt rows or more). Rows with at most 512 blocks of four tokens in front of them see all of these blocks, as in stock: windows of such rows go through the request's pages in
+#    order, without lists. For the other windows unite makes the union of the rows' choices in groups of eight tokens; the choice itself is stock's, and a token outside of a row's own 512 blocks and
+#    of its last block that is not full yet gets no weight in that row. When a step has at most 48 of these windows, all of them are worked on in halves of eight rows. Keys and values are stock's BF16
+#    numbers. The weights are kept against a reference exponent that moves with the row's heaviest token so far, and are rounded to BF16 before the products with the values. Error of the output
+#    against the same formula in FP64: 2.32 to 2.37e-3 on average, worst row 2.67e-3, as with the kernels before. The step of 4,096 prompt rows only keeps the base's kernels. A short launch lets the
+#    blocks of the windows, which need whole SMs, take their places in front of those of the decode attention.
+#  - steps with prompt rows at 17 captured sizes: the output projections, the input projections of the layers without class Crowd and those of the draft layer call cuBLAS in up to four parts (blocks
+#    of rows or of outputs; those of the layers with class Crowd are one call or that class, see below), where one call for all would take a slower kernel of its own. No new kernel; the results are
+#    the same in every bit.
+#  - class Whole (kernels pour8 and pour8_fold): the input projections of layers 0 to 39 in decode steps of 196 to 384 rows, as products of whole numbers of 8 bits (described under APPROXIMATIONS).
+#    prepare() of each layer makes its table from the checkpoint's own weights, one signed byte a weight and one FP32 scale an output: 972 MB of GPU memory for the 40 layers beside the BF16 weights,
+#    which stay for all other steps. pour8_fold also does the short convolution of the recurrent layers for these rows and writes its pages, as the base's kernel pour_fold does (same formula, same
+#    order of the additions). Both kernels may start while the kernel in front of them is still writing their input; they wait for its end before they read it.
+#  - class Crowd (kernels crumb and crowd): the input projections of 34 layers (4 to 14, 16 to 18 and 20 to 39) in steps of 1,000 to 4,096 rows that hold decode rows and prompt rows, as products of
+#    whole numbers of 8 bits (described under APPROXIMATIONS), with class Whole's tables of the weights. The captured halves of these steps do not hold the projection: between the two graphs the layer
+#    launches either class Crowd or, in all other steps of this size, the BF16 product (same rows, same memory). Before class Crowd the first mixing block runs as three single launches instead of from
+#    the first graph, with the graph's operands, and crumb takes its places while that block still runs and waits there for its end; neither changes a number. 8.4 MB of GPU memory for the bytes of a
+#    step's rows.
+#  - the draft layer's attention reads 8-bit copies of its keys and values too (when and how: see APPROXIMATIONS): an eleventh pool of the size of each of the ten (0.9 GB), two builds of the kernel
+#    that chooses the blocks (four rows or one row a request) which find the copies of the draft layer's pages, and a build of the attention core for steps with one row a request.
+#  - DRAFT_PICTURE: one more row for the table PICTURE, for the draft layer's experts: mean, 16 directions and remaining spread of their inputs, measured on 48 chats (71,856 tokens with their prompts)
+#    that the unmodified model wrote itself. It is read once, when the draft layer's expert weights are packed. It holds no weights, prompts or tokens.
+#  - batch rule: up to 96 requests run at a time (base's; stock: 64) while the free pages allow it. A waiting prompt is held until 3 can start together (2 with 24 to 35 requests in the engine, never
+#    with fewer) or for 12 scheduling calls (base: 2 and 6), but not while another prompt is still being read. A prompt that seems to start a chat is let in only if the pages of the contexts whose
+#    reply ended in the last 4 scheduling calls, and whose next turn has not come yet, would still find room beside it. While requests decode and fewer than 8 prompts are being read or could start,
+#    the step behind one that read prompt rows starts no prompt and has at most 576 tokens, decoding requests first (base's). The order of waiting prompts and this rule use only the lengths and ages
+#    of requests, also of finished ones, to guess which prompts continue an earlier chat (base's); no tokens and no names. The order (base's): first the prompts that seem to continue a chat (from 15
+#    tokens shorter to 32,768 tokens longer than one of the last 512 contexts that left the engine) and those that waited while more than 524,288 tokens were processed, then the others; in both groups
+#    the newest first (stock: the oldest first). The lengths of finished contexts include their replies and come from tree_cache.
+#  - class Hall and class Attend8: 8-bit copies of the keys and values of the requests that decode, and an attention core that reads them (described under APPROXIMATIONS). Up to 1,552 pages of 576
+#    tokens have a seat in a pool of copies at a time (9.2 GB of GPU memory for the ten attention layers, allocated by prepare() of the layers, so that the KV cache gets less room). A record holds the
+#    keys and values of four tokens in one of the two key/value heads in 2,064 bytes. In every decode step of more than 64 rows the kernel that chooses the blocks makes the records of the step's new
+#    tokens (three more seats a layer), and kernels on a stream of their own (in captured graphs of up to 184 or of 385 to 512 rows: on the engine's stream), started in front of layer 0 and waited for
+#    by the first attention layer (in steps of 196 to 384 rows already by layer 1, which takes the product of class Enrich from the same stream), give seats to pages that need one (up to 64 a step)
+#    and make the records that are missing in pages with a seat. Rows that are written in another way than by the decode core, and pages whose bytes come from host memory or a block copy, lose their
+#    records first. An entry of a page without a seat is read from the KV cache and rounded inside the core. The core is one launch of 8 blocks a request on two blocks an SM; entries with copies stand
+#    first in a list, and requests with many entries without copies come earlier. The four parts of a row's sums are stored in BF16 (base: FP32) and added in FP32. For requests of four rows (all
+#    decode rows of the target layers, the draft layer's first pass) the kernel that chooses the blocks also makes the bytes of the queries, once a request, and the core (ATTEND_LEAN) reads them and
+#    its lists from memory (two buffers of 2.7 MB, one for the target layers and one for the draft layer's first pass); it keeps its running sums relative to a reference score that seldom moves and
+#    takes 1/x and log2 from the GPU's approximate FP32 instructions. Requests with one row a pass keep the core that makes the bytes itself.
+#  - pass_through: L2 evict-first hint on the key and value loads of the older attention core (attend_kernel), which now serves only decode rows of the draft layer while no context of the step is
+#    longer than 1,024 tokens; class Attend8 sets the same hint in its own loads.
+#  - a prompt chunk of 1 to 4 tokens beside decode requests goes through this file's own recurrent kernels instead of vLLM's (in steps that run from this file's graphs), and in steps of more than 64
+#    rows through its attention kernels if it has four tokens or the step has 64 prompt rows or more; the decode rows of such a step keep this file's kernels too (base: the whole step went to vLLM's).
+#  - tree_cache keeps the start of conversations longer in host memory: the recurrent state at the last whole page of a prompt that goes on from no earlier reply, and the attention pages in front of
+#    it. Such a prompt is recognised by its page hashes: none of its whole pages is the end of another such start that is kept or of one of the last 512 contexts that finished requests left behind
+#    (contexts of less than a page, the last 64: by their length, their last eight tokens and a hash of all). When room is needed, the last 96 such prompts, with at most 192 attention pages together,
+#    are passed over. What is served stays what stock's rule allows: whole pages with the bytes that were computed for this very prefix. The host cache tier (base's) copies the recurrent states at
+#    page borders of running and finished requests and the attention pages of contexts that leave the engine to page-locked memory: 288 states and 320 attention pages, 14.5 GB (base: 192 and 640, 15.4
+#    GB), at most 128 attention pages of one request (base: 320); the GPU pages of a copied state are given back first. The attention pages of a finished request go to host memory only if they belong
+#    to the start of a conversation that others may share (described at the beginning of this item) or while fewer than 256 blocks of the KV cache are free; those of a request that is taken out of the
+#    batch always do. A scheduling call only notes these copies; they are launched behind the layers of the coming step, in front of the output head (base: at the scheduling call). If no step has run
+#    in between they are launched at the next scheduling call, and earlier when a noted copy has to be read back or the prefix cache is reset. Their blocks stay referenced until they have ended. With
+#    the original expert weights (33.0 GB, page-locked) and the managed copy of the n-gram table beside stock's own (20.5 GB) the bundle needs about 68 GB of host memory more than stock.
+#  - tree_cache serves or moves a page or state only after the step that writes it, and writes nothing from host memory into blocks that were freed since the last launch and still hold a cached page;
+#    a request whose recurrent state is compact raises an error if it comes back as a plain row. The base's small table of the steps with prompt rows (recur) no longer grows without end.
+#  - tree_cache: a page that the scheduler registers behind a step's output, and whose request it leaves out of the next call, counts as not yet written as well.
+#  - limits of waits. These waits end after about 20 ms at full clock (up to about 50 ms at a low clock), report the kernel, and the engine stops with an error at the next scheduling call: all barrier
+#    waits of the recurrent kernels; the waits on counters in device memory of the fused mixing kernel, the expert kernel and add_parts; all waits of the decode attention core, of class Tall and of
+#    class Tall2. Also all waits of decide and of shared_small except those of the hardware barrier of a cluster. Also the waits on counters in device memory of pour8 and pour8_fold, choose_many and
+#    ple_run, and all waits of crowd (barriers and counters in shared memory). The waits of rule are barrier waits of a recurrent kernel (above); conv has no such waits. The other barrier waits in
+#    shared memory have no limit: _hcd_combine and _hcd_mix, pour8 and pour8_fold, attend_windows, the experts, the fused mixing kernel and the base's other mixing, projection, window attention and
+#    output head kernels.
+#
+# APPROXIMATIONS against stock. No expert is removed: all 256 experts of every layer are kept, and every token runs the 8 experts with the highest router scores, as in stock. Where the 8th and 9th
+# score are equal within rounding, the choice can differ from stock's.
+#  - Routed expert weights are stored in fewer bits than stock's FP8. An expert has two products: the first one with its gate and up matrix, the second one with its down matrix. Layers 0 to 39, 10,240
+#    experts: first product 3,158 in the 5-bit form (5.06 bits a weight with scales), 7,082 in the 4-bit form (4.06 bits a weight with scales); second product 2,155 in the 6-bit form (6.03 bits a
+#    weight with scales), 8,085 in the 5-bit form (5.06 bits a weight with scales) (base: 5,120 experts in the 5-bit form, 5,120 in the 6-bit form, both products alike). Fixed tables in the file say
+#    which expert takes which form (FORMS, FORMS_DOWN, LIGHT, LIGHT_DOWN). The weights of every form are rounded with error feedback (see PICTURE above; the base rounds without it). Draft layer 40:
+#    all 256 experts in the 5-bit form, with error feedback too (see DRAFT_PICTURE above). These weights are used in every step, prompts and decoding. The original weights stay unchanged in
+#    page-locked host memory and the model's own tensors point to them, so that stock's layer still runs with its own weights, for example as the reference of the audit.
+#  - Activations of the expert layers are FP8 with power-of-two scales, as in stock, but with fewer scales (base's). Stock has one scale for every 128 channels of every row. Here the input of the
+#    first product has one scale for the whole row of 2,048 channels, and the input of the second product one scale for every 128 channels of a work chunk, that is of up to 96 rows of one expert (48
+#    where the second value below is used). In layers 4 to 39, steps of up to 512 rows add a second FP8 value that holds 16 x the remainder of the first, for the inputs of both products. Larger steps,
+#    layers 0 to 3 and the draft layer have the single value. The SiLU between the two products takes its sigmoid from the GPU's half-precision tanh (base's).
+#  - The outputs of a row's eight experts are added in BF16 in the order in which the GPU finishes them (base's), so the last bits of this sum can differ from stock's and from one run to the next.
+#  - Output head: weights in int8 with one scale per vocabulary row and 2,048 column factors (powers of 2^(1/4)), hidden states in int8 with one scale per row, exact int32 sums, logits in bf16.
+#  - Decode attention of the ten attention layers of the target model, in the decode rows of steps with more than 64 rows: the keys and values of the chosen blocks are read as signed bytes instead of
+#    BF16 numbers. The 256 numbers of a token's key, or of its value, in one key/value head share one BF16 scale (largest magnitude / 127, rounded up). An entry without a copy is rounded in the same
+#    way inside the core, so every key and value is the same number with and without a copy; who has a copy decides only the order of the list, that is which 64 tokens are worked on together. The
+#    query of a row and head is one signed byte a number with one scale (largest magnitude / 127). An attention weight is one unsigned byte relative to the largest product of weight and value scale
+#    among its 64 tokens, so a product below 1/510 of that adds nothing to the sum of the values (the sum of the weights, which divides it, takes every weight unrounded in FP32). The products are
+#    exact sums of whole numbers, the sums over the list FP32 numbers, and each of the four partial sums of a row is rounded to BF16 once. A key or value that is not finite makes all 256 dimensions of
+#    the eight query heads that read it NaN in the rows that see its token, where stock's kernel makes only the affected dimensions NaN for such a value and leaves out the part of the list that holds
+#    such a key. In the windows of prompt rows a value that is not finite makes the affected dimensions NaN in all rows of the window, also in rows that do not read its token. The rule that chooses
+#    the blocks is stock's (the highest scores; how many: see the item on fewer blocks) and reads the scores as in stock; among equal scores (for example zeros) the block with the smaller number is
+#    taken, in prompt rows (Pick) too, where vLLM's own operation may take another one. The KV cache itself keeps stock's BF16 numbers, unchanged. A token whose value vector is exactly zero in a head
+#    counts with a value scale of 2^-60, so that its weight still enters the sum of the weights. Against the same formula in FP64 on recorded keys, values and queries the attention output of a row
+#    differs by 0.8 % on average and 2.7 % at most (the BF16 path: 0.24 % and 0.27 %), behind the output projection by 1.3 % and 3.1 % (the BF16 path: 0.5 % and 1.1 %). Prompt rows (but not those of a
+#    piece of exactly four tokens, which this file's decode core takes along with the decoding requests) and steps of up to 64 rows do not use the copies. Very small numbers count as zero in these
+#    products: a key or value vector of 256 numbers whose largest one is below 2^-118, a query of a row and head whose largest number is below 2^-100, and a row of an input projection whose largest
+#    number after the rotation is 1e-30 or less. (The scale of a value vector of exactly zero is 2^-100 instead of 2^-60 in the draft layer's passes with one row a request.) Real rows are far above
+#    these limits: in 114,032 tokens of test texts the largest number of a value vector of the ten attention layers was never below .3.
+#  - Input projections of the decode steps: in a step of 196 to 384 rows (49 to 96 requests of four rows each) in which every row belongs to a request that decodes, the input projections of layers 0
+#    to 39 are products of whole numbers instead of BF16 numbers: in the recurrent layers in_proj_qkv, in_proj_z, in_proj_b and in_proj_a (one product of 12,352 outputs x 2,048 inputs), in the
+#    attention layers q_proj (query and gate), k_proj, v_proj and the projection of the block scores (9,856 x 2,048). Rows: 16 neighbouring inputs go through sums and differences, (a, b) -> (a + b, a
+#    - b), four times (a Hadamard rotation, which spreads single large numbers); then the row is rounded to whole numbers from -127 to 127 with one scale, its largest number. Weights: rotated the same
+#    way, divided by 16, rounded to -127 .. 127 with one scale an output, the one of eleven (1 to .6 times the largest weight / 127) with the smallest squared error. The sums of the products are exact
+#    in 32 bits; the result is multiplied with both scales in FP32 and rounded once, to BF16. All other steps, except those of the next item, multiply with the checkpoint's BF16 weights as before:
+#    steps of prompt rows only (among them the first step of 4,096 rows), steps with prompt rows of fewer than 1,000 rows, decode steps of other sizes, and the draft layer. Only the size and the kind
+#    of the step decide, never who looks at the result; the lower limit stands right behind the size of a decode graph (192 rows), so a decode step that is padded up to a graph takes the same products
+#    as without graphs (the graphs of 256 rows that this file records itself for steps with prompt rows multiply with the BF16 weights). A row with NaN or infinity gives a row of NaN and changes no
+#    other row. Error of the products on recorded rows against the exact products (norm of the difference over the norm of the result, mean over rows and layers): recurrent layers q, k, v .7 %, gate
+#    .4 %, a .5 %, b .4 %; attention layers q and gate .5 %, k .9 %, v 1.1 %, block scores .7 %; largest single row 4.7 % (a value projection), 3.5 % in the recurrent layers (the BF16 products
+#    themselves: .16 %). What it does to the outputs of a layer, on 144 chats that no choice was made on (90,631 decode rows a layer): on 4 to 5 % of the rows one of the eight chosen experts changes,
+#    where two gates are nearly equal; 3.6 % of the rows of the experts' sum differ by more than .15 from the unmodified layer's (worst layer, 19: 7.3 %; with the packed expert weights and the 8-bit
+#    keys and values alone 1.0 %, worst layer 6.1 %). These shares hold for the products, the packed expert weights and the 8-bit keys and values alone, without the rounding of this file's other
+#    kernels and with 512 blocks. On other contents it is more: in the decode rows behind 64 prompts that repeat a passage of 100 to 190 tokens (the form of the arena's public prompts) 7.3 % of the
+#    rows (2.2 % with the packed expert weights and the 8-bit keys and values alone), in the worst layer, 19, 13.7 % (12.1 %). In drawn steps in which all 65 requests write the same unusual content
+#    the worst of 500 steps and 40 layers has 36.9 % for digits (35.4 %), 32.7 % for the digits of pi (25.4 %) and 29.6 % for spaced digits (19.2 %). The difference does not grow over many steps (144
+#    steps of four whole layers with made-up rows, states and caches carried on).
+#  - Input projections of the steps with prompts: in a step of 1,000 to 4,096 rows that holds rows of decoding requests and rows of prompts, the input projections of 34 layers (4 to 14, 16 to 18 and
+#    20 to 39) are products of whole numbers as well, for all rows of the step, with the same tables, the same rotation and the same rounding as in the decode steps above. Layers 0 to 3, 15 and 19,
+#    the output projections, the draft layer, steps of fewer rows and steps of prompt rows only multiply with the BF16 weights. (vLLM's description for the attention layers counts the last piece of a
+#    prompt of up to four tokens as decoding rows; the description for the recurrent layers, which does not, decides here, so a step of prompts alone keeps the BF16 weights also with such a piece.) A
+#    request that is alone in the engine never meets these products while its prompt is read; under load 97 % of the prompt rows do (567 recorded steps). The kind of the step, its number of rows and
+#    the layer decide, never who looks at the result. Error of the products against the exact ones on 121,680 recorded rows: .8 % on average, largest row 2.5 %. What it does to the outputs of a layer:
+#    one of the eight chosen experts changes where two gates are nearly equal. On 80 prompts of about 1,030 tokens that say a passage again and again 5.4 % of the rows of the experts' sum differ by
+#    more than .15 from the unmodified layer's (.07 % with the packed expert weights alone), in the worst layer, 23, 9.2 %, in the worst single prompt 13.1 %; with random noise in the place of the
+#    rounding of the other kernels (its size fitted to one audit run of an earlier build) 6.7 % on average and 9.4 % in the worst layer, 16, on 30 such prompts. Single parts of a row are further off
+#    than the whole row: up to 5.0 % (a value projection, layer 35). On 13 long texts (digits, base64, one word or line again and again, program text, eight languages; 4,368 to 12,016 tokens) the
+#    worst 1,000 neighbouring rows of a layer have 18.7 % of such rows, the worst 256 have 24.6 %. Layers 3, 15 and 19 keep the BF16 product because such texts gave them the largest shares (layer 19
+#    on digits: 27.5 % of 1,000 rows). Whole model on long prompts, on top of the products in decode steps, measured with whole numbers in 37 layers: KL +.0003 +- .0005 nats a token, expected loss of
+#    the written tokens under the unmodified model +.0002 +- .0008. In the same measuring frame on 115 chats (68,172 written tokens behind 680 to 7,500 tokens of prompt), 48 of them still with whole
+#    numbers in the 37 layers and 67 with the final list of 34 layers: KL -.0003 +- .0006, expected loss -.0024 +- .0011 (the 67 chats alone: -.0005 +- .0009 and -.0022 +- .0012). What all products of
+#    whole numbers of this item and the one before do to the written text: the 160 chats of the item 'The bundle as a whole' went through an earlier build with and without them: KL +.00003 +- .00011
+#    nats a token, expected loss of a drawn token -.00005 +- .00032 with them. That build used them in decode steps from 260 rows on, and only about a quarter of these tokens was written while so many
+#    requests were running (in a timed run of this bundle 99 % are written in steps that use them); on that quarter alone (tokens sorted by a reconstruction of the load from the reply lengths) the
+#    figures are +.0003 +- .0002 and -.0009 +- .0005.
+#  - Keys and values of the draft layer: its attention reads signed bytes (one BF16 scale for the 256 numbers of a key or value of a head) instead of BF16 numbers, in the same format as the target
+#    layers' copies, in the first pass (four rows a request) with the same kernels and in the passes with one row a request with the core that makes the bytes of the queries itself (see class
+#    Attend8), in rows that decode only: always in the engine's whole decode graphs; in all other passes (also in a run without graphs) once a context of the step is longer than 1,024 tokens, but not
+#    in passes of up to 64 rows that hold prompt rows. Attention output of a row against the BF16 path: 1.2 to 1.4 % (median), 5.2 % at most. The draft layer only proposes tokens; which tokens are
+#    written is decided by the target model.
+#  - The draft layer's expert weights in five bits are rounded with error feedback (base: six bits, without it): sum of a row's experts against the unmodified weights 5.9 to 6.2 % (median), 12.4 % at
+#    most where the same experts are chosen; with the 8-bit copies another expert is chosen now and then, and 1.5 to 1.8 % of the rows differ by more than 15 %. Accepted tokens a step on 48 chats of
+#    our own (59,252 places): 2.7701 with these weights and the copies, 2.7709 with five bits without feedback and no copies, 2.7716 with the base's six bits and no copies, 2.7717 with the unmodified
+#    layer.
+#  - Draft layer attention: decode rows read the best 256 blocks (1,024 tokens) instead of 512 once a context of the step is longer than that (passes of up to 64 rows that also hold prompt rows: 512).
+#  - The attention of the target model reads fewer blocks of the context than stock's in the decode rows of steps of more than 64 rows, once a context is longer than 1,536 tokens: each of the four
+#    rows of a request puts its 384 blocks of four tokens with the highest scores into one list for the request (stock: every row reads its own best 512), and a row gives weight to every block of that
+#    list that is among its own best 512 (up to the width of one bin of the histogram in which the kernel finds that limit). On recorded replies a row then reads 454 blocks on average where stock
+#    reads 512, and a request's list has 606 blocks instead of 765. Prompt rows and steps of up to 64 rows read 512 blocks as in stock, except the rows of a prompt piece of exactly four tokens in a
+#    step of more than 64 rows: this file's decode core takes them along with the decoding requests, and they read such a shared list of 384 blocks a row too. Measured with the unmodified model on 160
+#    chats (844,986 places) with nothing but this change: KL to all 512 blocks +.0004 +- .0001 nats a token, expected loss of a token drawn by the served rule +.0002 +- .0003, loss of the written
+#    tokens themselves +.0000 +- .0002. In a whole bundle (given replies, the same chats, see the item 'The bundle as a whole'): added to an earlier build of this bundle it raised the KL from the
+#    unmodified model by .0002 and the expected loss of a drawn token by .0003; the build measured in that item, which has other changes besides, stands at +.0002 and -.0000 against the same earlier
+#    build. What it does to the outputs of a layer, measured in layer 11 on eight long texts (3,600 to 6,000 tokens, 34,348 decode rows) with this file's own kernels, states and caches carried on from
+#    step to step and the unmodified expert weights, against stock's kernels reading the same tokens as a prompt: in decode-only steps 10.8 % of the rows of the experts' sum differ by more than .15
+#    (9.8 % with 512 blocks), in the worst step 18.6 % (15.5 %); beside prompts 10.3 % (9.9 %). In the 15 other layers measured in this way (0 to 3, 8 to 10, 28 to 31, 36 to 39) it is .6 to 8.3 % in
+#    decode-only steps.
+#  - Recurrent states: between page borders one page of a request holds a base matrix for every head and another page a log of up to 16 token records (decay in FP32, correction and key in BF16; 516
+#    bytes a head and token). The state is the base with the accepted records applied in their order by stock's update rule. A decode step appends its records behind the accepted ones and does not
+#    write the base, except when more than 12 rows of the log are in use: then it writes the base anew with all of them applied (about every fifth step) and starts the log again. The other pages of
+#    the request are stale meanwhile. Against stock the corrections and keys are rounded to BF16 before they are applied, and the matrix is rounded to BF16 once in about five steps instead of in every
+#    step. Shortly before a page border (576 tokens) all copies are written in full; a request that gets fewer than 4 tokens in a step writes a whole matrix for each of them. The form is the same in
+#    the timed run and in the audit, except in steps of up to 512 rows that hold rows of decoding requests and rows of prompts: without graphs, as in an eager audit, whole matrices are written there
+#    and vLLM's kernel runs the decode rows. Stock's kernel, started from these pages between two page borders, does not find the state it expects there (as with the base's form); a check of these
+#    layers needs its own record of stock's states.
+#  - Faded bases: a base is left out of a decode step, and of the next whole matrix, when its part in the state is smaller than 2^-9 of the state: the Frobenius norm of the base, rounded up, times the
+#    product of the decays since then is compared with the largest entry of S k, k the key of the last accepted token (its length is at most 1, so this entry is not larger than the norm of the state).
+#    That is less than the rounding of a state to BF16 for the state as a whole. A single output row can lose more when its query has nothing in common with the last keys: up to all of it with
+#    constructed inputs, less than 1 % in .6 million rows of recorded inputs and in .5 million rows of the same inputs in another order. Only bases that a decode step has written can fade, only for
+#    the first 112 requests of a step, and not in a step that writes whole states. Four bytes a head and one byte a head, unused before, hold the norm and the marks.
+#  - Other kernels compute stock's formulas in another order or with other intermediate roundings; their outputs differ from stock's at rounding level, not in every case bit for bit. Where two gates
+#    are nearly equal, that is enough to change one of a row's eight experts: in prompts of 1,024 tokens the chosen experts differ from those behind stock's own launches in 6.3 to 8.5 % of the rows
+#    (3.9 to 5.8 % without classes Tall2 and Enrich), and 5.7 to 7.5 % of the rows of the experts' sum differ by more than .15 (3.6 to 5.1 % without them), in the worst of 62 prompts, a structured
+#    log, 15.5 % (12.9 %). Prompts that repeat one token or a few tokens again and again go beyond that, because the same near tie of two gates stands in all their rows: of 30 such prompts of about
+#    1,000 tokens the worst has 52 % of these rows ("ha ha ha", layer 1; 22 % without classes Tall2 and Enrich), the next ones have 20 % (layer 3) and 19 % (layer 0); in layer 19 the mean is 13.6 %
+#    and the worst 16.1 % (7.7 % and 13.7 % without them). Layers 0 to 3 and 16 to 19 were measured. On 64 prompts in the form of the arena's public ones, read one by one in the engine with this
+#    build, the worst prompt and layer has 8.6 % of such rows; when 96 such prompts were sent together, twice, the worst group of rows that the audit judges together had 13.7 %, not counting the
+#    engine's own start-up rows (20.1 % with them). In _hcd_combine and class Tall2 the partial sums of the down product are rounded to BF16 and then added in FP32 (stock: one sum in FP32). In
+#    _hcd_mix and class Tall2 the gate is (1 + tanh(y)) / 2 with the GPU's approximate FP32 tanh instead of sigmoid(2 y). The sigmoid in the SiLU behind the convolution of ple_step uses the GPU's
+#    approximate FP32 exp2 and 1/x (the sigmoid of its gate does not). Error of its output against FP64: 1.7e-3 on average and 1.8e-3 in the worst row with made-up random inputs, 2.6e-3 on average and
+#    8.0e-3 in the worst of 30,772 decode rows of real texts, the same as with the former sigmoid (vLLM's own launches on these rows: 7.4e-3 and 3.5e-2). The base's fused mixing kernel (177 to 384
+#    rows: first block of layer 0, and of layer 1 in the graphs of 256 rows that this file records itself) keeps 20 of the 24 mantissa bits of its partial sums and limits the size of the low-rank
+#    numbers to 2^-30 .. 2^33. exp2, log2, 1/x and 1/sqrt(x) come from the GPU's fast approximate FP32 instructions also in other kernels of this file, the base's and ours: in the attention cores, the
+#    merge of their parts and the prompt windows, in the mixing blocks, in the input projections with convolution, in the scales of the experts' kernel, in class Reel and in the recurrent kernel
+#    gdn_brief, which is compiled with fast math, so that its exp, log(1 + x) and 1/sqrt(x) are the fast forms too. Their errors are below that of rounding to BF16. The fused mixing kernel takes a
+#    gate below 2^-62 as 2^-62.
+#  - The bundle as a whole, measured in two ways (nats a token, the unmodified model as the judge). (a) Given replies: 160 recorded chats (844,986 written tokens) through the decode steps of this
+#    bundle and of stock, with up to 96 chats open at a time until the last of the 160 has begun, then with fewer and fewer: by the lengths of the replies about 45 % of the tokens of this bundle's
+#    pass were written while 49 or more requests were running (in a timed run 99 %), about 45 % with 17 to 48 requests, where the input projections multiply with the BF16 weights, and about 10 % with
+#    16 or fewer, where the 8-bit copies and the shorter block lists are not used either; the build measured differs from this file in one line, which acts on value vectors of exactly zero only. The
+#    yardstick is one reading pass of the unmodified model over the finished chats. KL from it (its 20 likeliest tokens one by one, all others as one class) .0163, stock's own decode steps .0117, a
+#    second reading pass of the unmodified model .0099. A token drawn by the served rule (temperature 1, top-k 20, top-p .95) has an expected loss that lies .0157 above that of the yardstick's own
+#    distribution, with stock's own decode steps .0123, with the second reading pass .0102, so .0034 more than stock. (b) Own replies: a recorded load of 1,552 replies of an earlier build with nearly
+#    the same arithmetic (512 blocks, the former core of the decode attention, BF16 input projections in decode steps of 196 to 259 rows, the base's kernel for the first mixing block of layer 1 and of
+#    the draft layer) and as many of stock: expected loss of the written tokens +.0009 +- .0008 against stock's own replies, together with two builds before it (which had no products of whole numbers
+#    in steps with prompts) +.0018 +- .0005. Four builds together, one of them with a further approximation that this bundle does not have (the stored bases of the recurrent states in 8 bits), have
+#    +.0022 +- .0006 on all 384 chats, +.0034 +- .0009 on the 160 chats of (a) alone and +.0014 +- .0007 on the other 224. Both ways together, the best estimate is .0025 to .0035 nats a token above
+#    stock.
+#  - The n-gram table is served from a copy in managed host memory with unchanged values. Two more changes of vLLM's objects leave the numbers as they are (base's): the weights of in_proj_qkvz and
+#    in_proj_ba of a recurrent layer point to one joint copy with the same values, and the manager of the n-gram layer's convolution state reserves no pages for drafted tokens (stock: three a request,
+#    which nobody reads). GPU memory (base's): prepare() resets the allocator's peak counter, so that vLLM keeps no room for the packing of the weights beside the KV cache; block scores of prompt rows
+#    are made in parts of at most 128 MB (stock: 512 MB); the int8 output head takes .51 GB, and 256 MB are reserved in vLLM's graph pool for the graphs that this file records. In steps of more than
+#    512 rows the first layer looks how much GPU memory PyTorch's allocator holds; when that has become less since the last such step, it asks once for 640 MB and gives it back to the allocator at
+#    once, so that the reserve stays (base's).
+
+bundle_id = "qwen435b-k46-stack-w4"
+abi_version = "goldsplit-op-abi-v0"
+
+[competition]
+arena = "qwen435b-h100-node-v1"
+target = "engine"
+mode = "slot"
+
+[[ops]]
+slot = "model.layers.0"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.1"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.2"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.3"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.4"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.5"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.6"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.7"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.8"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.9"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.10"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.11"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.12"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.13"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.14"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.15"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.16"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.17"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.18"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.19"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.20"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.21"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.22"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.23"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.24"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.25"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.26"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.27"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.28"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.29"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.30"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.31"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.32"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.33"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.34"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.35"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.36"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.37"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.38"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.39"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.40"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "tree_cache"
+source = "kernels/layers.py"
+entry = "cache"
+
+[[ops]]
+slot = "queue_order"
+source = "kernels/layers.py"
+entry = "order"
+
+[[ops]]
+slot = "batch_policy"
+source = "kernels/layers.py"
+entry = "plan"
+
+[[ops]]
+slot = "logits_processor"
+source = "kernels/layers.py"
+prepare = "projection"
+entry = "head"
