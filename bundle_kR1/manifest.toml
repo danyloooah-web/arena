@@ -1,0 +1,376 @@
+# ORIGIN. The base of this bundle is the public bundle of UID 46 of this arena, content hash fd936511b61e1d5f35cbdbc30f296c609376bb8e213d45b978cc4221ccdc0ff9.
+# Its Python frame and most of its kernels are used here: packed expert weights and their kernel, hyper-connection and projection kernels, decode attention, output head,
+# compact recurrent states, host cache tier, scheduling and batch rules. They are not our work. Of the 150 functions and classes in the file, 74 are the base's unchanged, 26 are changed and 50 are new.
+#
+# READING. kernels/layers.py has 19,106 lines (2.5 MB). Lines 5,991 to 15,225 are one data table (PICTURE, base85, 77 % of the file, described below); the other 9,871 lines are the code.
+# The file reads no environment variables and no files, starts no threads or processes, opens no connections and never asks whether it is timed or audited. Some launches depend on whether a CUDA graph is being captured
+# (number of streams, launch-order edges between kernels, class Merge, class Small, the join of the residuals): that changes the order of the launches and the last bits of sums, not the formulas. In layers 0 to 39 the mixing
+# blocks, the projections and the experts run from CUDA graphs that the file records itself at its first call outside a capture (base's class LayerReplay, padded to fixed sizes): in every step of more than 512 rows, also when
+# the engine runs without graphs, and, when the engine uses its breakable graphs, in the steps of up to 512 rows that have no whole decode graph (mainly steps with prompt rows). The attention and recurrence cores are launched
+# directly between them. The draft layer does not use these graphs.
+#
+# OURS, in kernels/layers.py:
+#  - gdn_brief: recurrent decode kernel for requests in the compact form (replaces the base's gdn_lazy; same formulas, the form of the states is described below). Every head of a request is an item. Four
+#    blocks of 128 threads share an SM, and each does everything for an item itself: it loads the base matrix and the log, multiplies both with the new keys and queries on the matrix unit, runs the recurrence on
+#    scalars per row, writes the outputs and the new rows of the log and, for a request that folds, the new base. The first rounds of items go by the number of the block, the later ones by ticket; requests that need whole
+#    matrices stand first in the work list, those that fold last.
+#  - gdn_brief does not read the base matrix of a head whose base has faded (described below under Recurrent states). In a full step (128 requests or fewer) that is about one head in six in our recordings of chats.
+#  - _hcd_combine, _hcd_sum, _hcd_mix: residual join and hyper-connection mixing in three launches, in steps of 68 to 384 rows after padding to the captured size.
+#  - class Tall (kernels hm, hs, hb): the same block in three launches in steps of 960 to 1,024 and 1,344 to 4,032 rows after padding to the captured size (897 to 1,024 and 1,281 to 4,032 real rows), that is in steps with prompt rows.
+#    Full steps (padded to 4,096 rows) keep the base's kernel, which rounds as stock does: the engine's warm-up step is 4,096 rows of one filler token, all alike, and there one tie in the router would count for a third of the rows.
+#    The number of rows alone decides which kernel runs; the choice is the same in the timed run and in the audit.
+#  - class Merge (kernel add_parts): decode attention, adds the four parts of the core with the base's operations. In steps without prompt rows a block starts when the parts of its
+#    rows are done, not behind the whole core. This holds in captured graphs; in eager mode the same kernel is launched behind the core, with the same values.
+#  - order of the decode attention: the core, and in steps without prompt rows also the merge, take the first 33 requests as they are numbered, the others longest block list first. The
+#    base's kernel that chooses the blocks writes this order at its end.
+#  - L2 discards: the base's kernel that chooses the blocks drops the block scores after it has copied them to shared memory; add_parts drops the four parts, the queries and the gates, in steps
+#    without prompt rows also the projection's output. They leave the L2 cache after their last read instead of being written back to memory. Nothing reads these buffers later.
+#  - block scores of the decode rows: two tiles a program in steps without prompt rows; the choice of the blocks is launched while the score programs still run
+#    (it waits for them before it reads a score). With two tiles a program vLLM's early start of the score kernel applies to more steps than in the base.
+#  - more L2 discards in decode steps: gdn_brief drops the values and gates of an item once they are in shared memory, _hcd_sum drops the partial sums it has added. Each of these lines has
+#    one reader and holds nothing else. _hcd_mix does not read the coming projection's weight ahead.
+#  - PICK / Pick: exact selection of the 512 largest block scores of a prompt row (replaces vLLM's top-k call there; checked against it at start-up; other shapes still use vLLM's). Two forms: from
+#    50,000,000 bytes of scores in a launch on, a row's scores are read once into shared memory.
+#  - score_prompts: vLLM's own block-score kernel for prompt rows, launched with tiles of 32 rows x 8 x 64 blocks.
+#  - steps with prompt rows: a rule from the number and length of the prompts says which of the two recurrences, prompt or decode rows, gets its place on the GPU first.
+#  - the zero bias of the padded prompt products is made with the module and shared.
+#  - expert kernel up to 512 rows: shorter loader of the token rows, empty rows are filled with zeros instead of keeping old data.
+#  - tables FORMS, FORMS_DOWN, LIGHT, LIGHT_DOWN and PICTURE. The first four say in how many bits the weights of an expert of layers 0 to 39 are stored, for its first product (gate and up
+#    matrix) and its second one (down matrix); they replace the base's table RARE. Which expert takes the lighter form was chosen on such chats (see PICTURE), on a few fixed texts and on the engine's own warm-up step (4,096 rows of one filler token), so that the error of the experts' sum stays small in single rows, too. PICTURE (base85, 1.48 MB of data): statistics of the inputs of the expert layers 0 to 39: for every layer the mean, 16 directions and the
+#    remaining spread of the 2,048 channels. We measured them on 36 chats (54,000 tokens) that the unmodified model wrote itself in answer to prompts of the arena's public file
+#    examples/arena_inputs/qwen435b/development-requests.json. PICTURE holds no weights, prompts or tokens. It is read once, when the weights are packed at start-up: 24,576 random inputs a layer are drawn from it with a fixed
+#    seed, and the rounding error of a weight is carried on to the later inputs of its row by these statistics (error feedback), in every form. No kernel reads it while serving. The six-bit format is the base's. The five-bit format has the base's layout, but the kernel keeps one more mantissa bit when it opens a word (mask 0x9F9F9F9F): that bit is a sum of bits that are stored for other codes, and the program that packs the weights looks for the codes that fit best.
+#    The kernel is the base's, compiled once for every pair of forms in use, with a four-bit form of ours: eight codes of four bits in a 32-bit word w; the kernel opens them as w & 0x9F9F9F9F and (w << 2 ^ w >> 2) & 0x9F9F9F9F, so that sign, two exponent bits and three mantissa bits of a code are stored bits or sums of two stored bits, and the program that packs the weights looks for the best words (trellis coded quantization, with the error feedback described above).
+#  - class Small (kernel shared_small): up product, SiLU and product, and down product of the shared expert in one launch beside the routed experts. It replaces two cuBLAS launches and
+#    vLLM's activation kernel in the engine's own captured graphs of 193 to 384 rows and in steps of 193 to 512 rows that run outside any graph (steps of up to 192 rows, also passes of the draft layer, keep those launches, on a stream beside the experts), as when the engine runs without graphs.
+#    All other steps keep those launches, also the ones that run from the graphs this file records itself. The kernel also makes the product with the gate's row, but that value is not used: the gate comes from vLLM's own launch
+#    in every step. It runs on four SMs for every 192 rows, which the expert kernel leaves free (base: 8). The blocks of a cluster load rows and weights for each other. Sums in FP32, every product rounded to BF16 once, as in
+#    the launches it replaces; the results differ from theirs at rounding level.
+#  - the base's kernel pour_fold (input projection of the recurrent layers) serves steps from 256 rows on after padding to the captured size (base: from 320).
+#  - decide: router product, choice of the eight experts of every row and the work lists of the expert kernel in one launch, in steps of up to 512 rows (instead of cuBLAS and
+#    the base's kernel choose_routes). Larger steps keep vLLM's own router and the base's kernel gather_routes. The router product is summed in two halves in FP32 and rounded to BF16 once. In these steps 12 instead of 8 cores
+#    read the first expert weights ahead.
+#  - batch rule: a waiting prompt is held until 3 can start together or for 12 scheduling calls (base: 2 and 6; with few requests in the engine it is not held).
+#    The order of waiting prompts and this rule use only the lengths and ages of requests, also of finished ones, to guess which prompts continue an earlier chat (base's); no tokens and no names.
+#  - class Hall and class Attend8: 8-bit copies of the keys and values of the requests that decode, and an attention core that reads them (described under APPROXIMATIONS). Up to 1,700 pages of 576 tokens
+#    have a seat in a pool of copies at a time (10.1 GB of GPU memory for the ten attention layers, allocated by prepare() of the layers, so that the KV cache gets less room). A record holds the keys and values of four tokens in 2,064 bytes. In every decode step
+#    the kernel that chooses the blocks makes the records of the step's new tokens (three more seats a layer), and kernels on a stream of their own, started in front of layer 0 and waited for by the first attention layer, give seats to pages that need one and
+#    make the records that are missing in pages with a seat. Rows that are written in another way than by the decode core, and pages whose bytes come from host memory or a block copy, lose their records first. An entry of a page without a seat is read from
+#    the KV cache and rounded inside the core. The core is one launch of 8 blocks a request on two blocks an SM; entries with copies stand first in a list, and requests with many entries without copies come earlier.
+#    The four parts of a row's sums are stored in BF16 (base: FP32) and added in FP32.
+#  - pass_through: L2 evict-first hint on the key and value loads of the decode attention core.
+#  - a prompt chunk of 1 to 4 tokens beside decode requests goes through this file's own attention and recurrent kernels instead of vLLM's.
+#  - tree_cache serves or moves a page or state only after the step that writes it, and writes nothing from host memory into blocks that were freed since the last launch and still hold a cached
+#    page; a request whose recurrent state is compact raises an error if it comes back as a plain row. The base's small table of the steps with prompt rows (recur) no longer grows without end.
+#  - limits of waits. These waits end after about 20 ms at full clock (up to about 40 ms at a low clock or in eager mode), report the kernel, and the engine stops with an error at the next scheduling call: all barrier waits of the
+#    recurrent kernels; the waits on counters in device memory of the fused mixing kernel, the expert kernel, the decode attention core and add_parts; all waits of class Tall.
+#    Also all waits of decide and of shared_small except those of the hardware barrier of a cluster.
+#    The other barrier waits in shared memory have no limit: _hcd_combine and _hcd_mix, the experts, the fused mixing kernel and the base's other mixing, projection, window attention and
+#    output head kernels.
+#
+# APPROXIMATIONS against stock. No expert is removed: all 256 experts of every layer are kept, and every token runs the 8 experts with the highest router scores, as in stock. Where the 8th and 9th score are equal
+# within rounding, the choice can differ from stock's.
+#  - Routed expert weights are stored in fewer bits than stock's FP8. An expert has two products: the first one with its gate and up matrix, the second one with its down matrix. Layers 0 to 39, 10,240 experts: first product
+#    3,149 in the 5-bit form (5.06 bits a weight with scales), 7,091 in the 4-bit form (4.06 bits a weight with scales); second product 2,155 in the 6-bit form (6.03 bits a weight with scales), 8,085 in the 5-bit form (5.06 bits a weight with scales) (base: 5,120 experts in the 5-bit form, 5,120 in the 6-bit form, both products alike). Fixed tables in the file say which expert takes which form (FORMS, FORMS_DOWN, LIGHT, LIGHT_DOWN).
+#    The weights of every form are rounded with error feedback (see PICTURE above; the base rounds without it). Draft layer 40: all 256 experts in the 5-bit form, without error feedback. These weights are used in every step, prompts
+#    and decoding. The original weights stay unchanged in page-locked host memory and the model's own tensors point to them, so that stock's layer still runs with its own weights, for example as the reference of the audit.
+#  - Activations of the expert layers are FP8 with power-of-two scales, as in stock, but with fewer scales (base's). Stock has one scale for every 128 channels of every row. Here the input of the first product has one scale
+#    for the whole row of 2,048 channels, and the input of the second product one scale for every 128 channels of a work chunk, that is of up to 96 rows of one expert (48 where the second value below is used).
+#    In layers 4 to 39, steps of up to 512 rows add a second FP8 value that holds 16 x the remainder of the first, for the inputs of both products. Larger steps, layers 0 to 3 and the draft layer have the single value.
+#    The SiLU between the two products takes its sigmoid from the GPU's half-precision tanh (base's).
+#  - The outputs of a row's eight experts are added in BF16 in the order in which the GPU finishes them (base's), so the last bits of this sum can differ from stock's and from one run to the next.
+#  - Output head: weights in int8 with one scale per vocabulary row and 2,048 column factors (powers of 2^(1/4)), hidden states in int8 with one scale per row, exact int32 sums, logits in bf16.
+#  - Decode attention of the ten attention layers of the target model, in the decode rows of steps with more than 64 rows: the keys and values of the chosen blocks are read as signed bytes instead of BF16 numbers.
+#    The 256 numbers of a token's key, or of its value, in one key/value head share one BF16 scale (largest magnitude / 127, rounded up). An entry without a copy is rounded in the same way inside the core, so every key and value is the same number with and
+#    without a copy; who has a copy decides only the order of the list, that is which 64 tokens are worked on together. The query of a row and head is one signed byte a number with one scale (largest magnitude / 127). An attention weight is one unsigned byte
+#    relative to the largest product of weight and value scale among its 64 tokens, so a weight below 1/510 of that counts as zero. The products are exact sums of whole numbers, the sums over the list FP32 numbers, and each of the four partial sums of a row is
+#    rounded to BF16 once. A key or value that is not finite makes the whole output of the rows that read its token NaN, where stock's kernel makes only the affected dimensions NaN.
+#    The rule that chooses the 512 blocks is stock's and reads the scores as in stock. The KV cache itself keeps stock's BF16 numbers, unchanged. Against the same formula in FP64 on recorded keys, values and queries the attention output of a
+#    row differs by 0.8 % on average and 2.7 % at most (the BF16 path: 0.24 % and 0.27 %), behind the output projection by 1.3 % and 3.1 % (the BF16 path: 0.5 % and 1.1 %). Prompt rows, steps of up to 64 rows and the draft layer do not use the copies.
+#  - Draft layer attention: decode rows read the best 256 blocks (1,024 tokens) instead of 512 once a context of the step is longer than that. All layers of the target model read 512 blocks as in stock.
+#  - Recurrent states: between page borders one page of a request holds a base matrix for every head and another page a log of up to 16 token records (decay in FP32, correction and
+#    key in BF16; 516 bytes a head and token). The state is the base with the accepted records applied in their order by stock's update rule. A decode step appends its records behind the accepted ones and
+#    does not write the base, except when more than 12 rows of the log are in use: then it writes the base anew with all of them applied (about every fifth step) and starts the log again. The other pages of
+#    the request are stale meanwhile. Against stock the corrections and keys are rounded to BF16 before they are applied, and the matrix is rounded to BF16 once in about five steps instead of in every step.
+#    Shortly before a page border (576 tokens) all copies are written in full; a request that gets fewer than 4 tokens in a step writes a whole matrix for each of them. The form is the same in the timed run and in the audit.
+#  - Faded bases: a base is left out of a decode step, and of the next whole matrix, when its part in the state is smaller than 2^-9 of the state: the Frobenius norm of the base, rounded up, times the product of the
+#    decays since then is compared with the largest entry of S k, k the key of the last accepted token (its length is at most 1, so this entry is not larger than the norm of the state). That is less than the rounding of a state to
+#    BF16 for the state as a whole. A single output row can lose more when its query has nothing in common with the last keys: up to all of it with constructed inputs, less than 1 % in .6 million rows of
+#    recorded inputs and in .5 million rows of the same inputs in another order. Only bases that a decode step has written can fade, only for the first 112 requests of a step, and not in a step that writes whole states. Four bytes a head and one byte a head, unused before, hold the norm and the marks.
+#  - Other kernels compute stock's formulas in another order or with other intermediate roundings; their outputs differ from stock's at rounding level, not in every case bit for bit.
+#  - The n-gram table is served from a copy in managed host memory with unchanged values.
+
+bundle_id = "qwen435b-k46-stack-r1"
+abi_version = "goldsplit-op-abi-v0"
+
+[competition]
+arena = "qwen435b-h100-node-v1"
+target = "engine"
+mode = "slot"
+
+[[ops]]
+slot = "model.layers.0"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.1"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.2"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.3"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.4"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.5"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.6"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.7"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.8"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.9"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.10"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.11"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.12"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.13"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.14"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.15"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.16"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.17"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.18"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.19"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.20"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.21"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.22"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.23"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.24"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.25"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.26"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.27"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.28"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.29"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.30"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.31"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.32"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.33"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.34"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.35"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.36"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.37"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.38"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.39"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "model.layers.40"
+source = "kernels/layers.py"
+prepare = "prepare"
+entry = "layer"
+
+[[ops]]
+slot = "tree_cache"
+source = "kernels/layers.py"
+entry = "cache"
+
+[[ops]]
+slot = "queue_order"
+source = "kernels/layers.py"
+entry = "order"
+
+[[ops]]
+slot = "batch_policy"
+source = "kernels/layers.py"
+entry = "plan"
+
+[[ops]]
+slot = "logits_processor"
+source = "kernels/layers.py"
+prepare = "projection"
+entry = "head"
